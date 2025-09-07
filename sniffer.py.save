@@ -1,0 +1,62 @@
+# sniffer.py
+# Run this as root (sudo) to capture packets on an interface.
+# It extracts simple features, queries the isolation forest model, and posts alerts to the Flask app.
+import time, requests, threading, os, subprocess
+from scapy.all import sniff, IP, TCP, UDP
+from utils import packet_to_features, load_model
+
+MODEL = None
+MODEL = load_model()
+SERVER_URL = 'http://127.0.0.1:5000/alert'
+AUTO_BLOCK = False   # set True to enable iptables blocking (Linux). Use with caution.
+
+def block_ip(ip):
+    if not AUTO_BLOCK:
+        print('[block_ip] AUTO_BLOCK disabled. Would block:', ip)
+        return
+    # Warning: runs iptables command with sudo. This requires the user to run sniffer.py with root.
+    cmd = ['iptables','-A','INPUT','-s',ip,'-j','DROP']
+    try:
+        subprocess.run(cmd, check=True)
+        print('[block_ip] Blocked', ip)
+    except Exception as e:
+        print('[block_ip] Failed to block', ip, e)
+
+def handle_pkt(pkt):
+    feat = packet_to_features(pkt)
+    import numpy as np
+    X = np.array(feat).reshape(1,-1)
+    try:
+        score = float(MODEL.decision_function(X)[0])  # higher = more normal; negative = anomaly for some models
+        pred = int(MODEL.predict(X)[0])               # -1 for anomaly, 1 for normal
+    except Exception as e:
+        score = 0.0
+        pred = 1
+    src_ip = pkt[IP].src if pkt.haslayer(IP) else '0.0.0.0'
+    dst_ip = pkt[IP].dst if pkt.haslayer(IP) else '0.0.0.0'
+    data = {
+        'src_ip': src_ip,
+        'dst_ip': dst_ip,
+        'features': feat,
+        'score': score,
+        'pred': pred
+    }
+    if pred == -1:
+        print('[ALERT] anomaly from', src_ip, 'score=', score)
+        # POST to server
+        try:
+            requests.post(SERVER_URL, json=data, timeout=2)
+        except Exception as e:
+            print('Failed to send alert to server', e)
+        # Optionally block
+        block_ip(src_ip)
+
+def start_sniff(interface=None, count=0):
+    print('Starting sniffing. Interface=', interface, 'count=', count)
+    sniff(iface=interface, prn=handle_pkt, store=False, count=count)
+
+if __name__ == '__main__':
+    iface = eth0  # set interface name like 'eth0' or 'wlan0' if needed
+    if os.geteuid() != 0:
+        print('Warning: sniffing often requires root privileges. Consider running with sudo.')
+    start_sniff(interface=iface)

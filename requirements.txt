@@ -1,0 +1,7 @@
+flask
+flask-socketio
+scikit-learn
+scapy
+requests
+eventlet
+numpy
